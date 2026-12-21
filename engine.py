@@ -48,9 +48,21 @@ def face(f, b, i):
 
 
 def spans(page):
-    for block in page.get_text(
-        "rawdict", flags=pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
-    )["blocks"]:
+    flags = pdf.TEXTFLAGS_RAWDICT & ~pdf.TEXT_PRESERVE_IMAGES
+    if next(page.widgets(), None) is not None:
+        # Checkbox appearance glyphs are form state, not editable page text.
+        rotation = page.rotation
+        try:
+            if rotation:
+                page.set_rotation(0)
+            display = page.get_displaylist(annots=False)
+            raw = pdf.TextPage(display.get_textpage(flags)).extractRAWDICT()
+        finally:
+            if rotation:
+                page.set_rotation(rotation)
+    else:
+        raw = page.get_text("rawdict", flags=flags)
+    for block in raw["blocks"]:
         for line in block.get("lines", []):
             for s in line["spans"]:
                 s["text"] = "".join(ch["c"] for ch in s["chars"]).replace(chr(160), " ")

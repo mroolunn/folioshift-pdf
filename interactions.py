@@ -5,6 +5,7 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QApplication
 
 from engine import pdf
+from group_clipboard import capture, paste_group
 from selection import inventory, transform
 
 
@@ -12,6 +13,7 @@ class Selection:
     def __init__(self, canvas):
         self.canvas = canvas
         self.win = canvas.win
+        self.clip = None
         self.objects = []
         self.rects = []
         self.reset()
@@ -36,6 +38,8 @@ class Selection:
         self.refresh()
 
     def refresh(self):
+        self.win.copy_group.setEnabled(bool(self.ids))
+        self.win.paste_group.setEnabled(self.clip is not None)
         self.win.delete_group.setEnabled(bool(self.ids))
         self.win.count_label.setText(f"{len(self.ids)} selected")
         self.canvas.update()
@@ -95,6 +99,62 @@ class Selection:
         if diff.manhattanLength() > 3:
             self.commit((diff.x() / self.win.scale, diff.y() / self.win.scale))
         self.refresh()
+
+    def copy(self):
+        win = self.win
+        if not self.ids or win.mode != "Select & move" or win.readonly:
+            return
+        try:
+            self.clip = capture(
+                win.data, win.n, [self.objects[i] for i in sorted(self.ids)]
+            )
+        except Exception as err:
+            self.clip = None
+            self.refresh()
+            win.status.setText(str(err))
+            return
+        self.refresh()
+        win.status.setText(
+            f"Copied {len(self.ids)} objects   •   Go to another page and press Ctrl+V"
+        )
+        self.canvas.setFocus()
+
+    def paste(self, point=None):
+        win = self.win
+        if self.clip is None or win.mode != "Select & move" or win.readonly:
+            return
+        QApplication.setOverrideCursor(Qt.WaitCursor)
+        try:
+            result, shift = paste_group(win.data, win.n, self.clip, self.objects, point)
+        except Exception as err:
+            win.status.setText(str(err))
+            return
+        finally:
+            QApplication.restoreOverrideCursor()
+        win.record(win.past)
+        win.future.clear()
+        win.data = result
+        win.render()
+        for obj in self.clip.objects:
+            rect = obj.rect + shift
+            dist, index = min(
+                (
+                    (abs(other.rect.x0 - rect.x0) + abs(other.rect.y0 - rect.y0), i)
+                    for i, other in enumerate(self.objects)
+                    if i not in self.ids and other.kind == obj.kind
+                ),
+                default=(100, None),
+            )
+            if dist < 5:
+                self.ids.add(index)
+        self.refresh()
+        if self.ids:
+            r = self.rects[min(self.ids)]
+            win.view.ensureVisible(round(r.x()), round(r.y()), 60, 80)
+        self.canvas.setFocus()
+        win.status.setText(
+            f"Pasted {len(self.clip.objects)} objects on page {win.n + 1}   •   Drag to reposition   •   Ctrl+Z to undo"
+        )
 
     def commit(self, move=None):
         w = self.win

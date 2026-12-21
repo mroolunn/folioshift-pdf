@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QLineEdit,
     QListWidget,
     QListWidgetItem,
+    QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
@@ -320,6 +321,22 @@ class Canvas(QLabel):
         self.targets = []
         self.markhit = None
 
+    def contextMenuEvent(self, event):
+        if self.win.mode != "Select & move":
+            return super().contextMenuEvent(event)
+        menu = QMenu(self)
+        copy = menu.addAction("Copy selection")
+        copy.setEnabled(bool(self.select.ids))
+        paste = menu.addAction("Paste here")
+        paste.setEnabled(self.select.clip is not None)
+        action = menu.exec(event.globalPos())
+        if action is copy:
+            self.select.copy()
+        elif action is paste:
+            self.select.paste(
+                (event.pos().x() / self.win.scale, event.pos().y() / self.win.scale)
+            )
+
     def keyPressEvent(self, e):
         if self.win.mode == "Select & move" and self.select.key(e):
             return
@@ -498,7 +515,16 @@ class Window(QWidget):
             "Delete selection", lambda: self.canvas.select.commit()
         )
         self.delete_group.setObjectName("delete")
-        for control in [self.count_label, self.delete_group]:
+        self.copy_group = button("Copy", lambda: self.canvas.select.copy())
+        self.paste_group = button("Paste", lambda: self.canvas.select.paste())
+        self.copy_group.setToolTip("Copy selected objects (Ctrl+C)")
+        self.paste_group.setToolTip("Paste on this page (Ctrl+V)")
+        self.clipbar = QWidget()
+        cliprow = QHBoxLayout(self.clipbar)
+        cliprow.setContentsMargins(0, 0, 0, 0)
+        cliprow.addWidget(self.copy_group)
+        cliprow.addWidget(self.paste_group)
+        for control in [self.count_label, self.clipbar, self.delete_group]:
             rail.addWidget(control)
             control.hide()
         rail.addStretch()
@@ -589,6 +615,7 @@ class Window(QWidget):
         bar.setContentsMargins(0, 0, 0, 0)
         self.num = QSpinBox()
         self.num.setKeyboardTracking(False)
+        self.num.editingFinished.connect(self.finish_page_entry)
         self.num.valueChanged.connect(lambda x: self.page(x - 1))
         self.total = label("")
         self.percent = label("")
@@ -621,6 +648,16 @@ class Window(QWidget):
             ("Ctrl+Y", self.redo.click),
         ]:
             QShortcut(QKeySequence(key), self, activated=fn)
+
+    def keyPressEvent(self, event):
+        if self.mode == "Select & move" and event.modifiers() & Qt.ControlModifier:
+            if event.key() == Qt.Key_C:
+                self.canvas.select.copy()
+                return
+            if event.key() == Qt.Key_V:
+                self.canvas.select.paste()
+                return
+        super().keyPressEvent(event)
 
     def show_pages(self):
         self.pages.setVisible(self.pagesbutton.isChecked())
@@ -660,7 +697,7 @@ class Window(QWidget):
         self.mode = name
         self.canvas.select.reset()
         self.canvas.select.refresh()
-        for control in (self.count_label, self.delete_group):
+        for control in (self.count_label, self.clipbar, self.delete_group):
             control.setVisible(name == "Select & move")
         if name == "Select & move":
             self.canvas.setFocus()
@@ -798,6 +835,7 @@ class Window(QWidget):
                 count = len(d)
                 scale = min(1.5, (self.width() - 235) / d[0].rect.width)
                 spans(d[0])
+            self.canvas.select.clip = None
             self.source = source
             self.data = self.saved = data
             self.past.clear()
@@ -832,6 +870,10 @@ class Window(QWidget):
             self.view.verticalScrollBar().setValue(0)
         except Exception as e:
             QMessageBox.warning(self, "Cannot open PDF", str(e))
+
+    def finish_page_entry(self):
+        if self.mode == "Select & move" and self.num.hasFocus():
+            self.canvas.setFocus()
 
     def page(self, n):
         if 0 <= n < self.count and n != self.n:
@@ -919,7 +961,7 @@ class Window(QWidget):
     def instructions(self):
         self.canvas.update()
         tips = {
-            "Select & move": "Drag a box or Ctrl+click objects   •   Drag to move   •   Arrows to nudge   •   Delete to remove",
+            "Select & move": "Drag a box or Ctrl+click   •   Ctrl+C to copy   •   Ctrl+V to paste   •   Right-click to paste here",
             "Read": "Drag to pan   •   Scroll to turn pages   •   Ctrl+F to find   •   Choose Edit text to make changes",
             "Edit text": "Click text to edit in place   •   Enter to apply   •   Esc to cancel",
             "Delete text": "Click text to delete it   •   Ctrl+Z to undo   •   Esc to read",
@@ -971,6 +1013,7 @@ if __name__ == "__main__":
             d = pdf.open()
             d.new_page().insert_text((70, 100), "Original")
             d[0].draw_circle((40, 96), 7)
+            d.new_page()
             d.save(src)
             d.close()
             win.load(src)
@@ -980,6 +1023,12 @@ if __name__ == "__main__":
             assert win.found is not None
             win.escape()
             win.select_tool("Select & move")
+            win.canvas.select.ids = {0, 1}
+            win.canvas.select.copy()
+            win.page(1)
+            win.canvas.select.paste()
+            assert len(win.canvas.select.ids) == 2
+            win.page(0)
             win.canvas.select.ids = {0, 1}
             win.canvas.select.commit((10, 10))
             assert win.past
