@@ -6,6 +6,10 @@ Copy a group of checkboxes and labels between pages, edit a sentence in place, o
 
 **[Download the Windows ZIP](https://github.com/mroolunn/folioshift-pdf/releases/latest/download/FolioShift-PDF-Windows-x64.zip)** · [Release notes](https://github.com/mroolunn/folioshift-pdf/releases) · [Report a problem](https://github.com/mroolunn/folioshift-pdf/issues)
 
+[![Buy me a coffee](https://img.shields.io/badge/Buy%20me%20a%20coffee-FFDD00?style=for-the-badge&logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/oungmrooluw)
+
+If FolioShift saves you time, you can [support its development](https://buymeacoffee.com/oungmrooluw). The editor is free to use.
+
 ![FolioShift with two form rows selected and page thumbnails on the right](preview.png)
 
 ## Start on Windows
