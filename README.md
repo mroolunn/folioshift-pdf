@@ -19,6 +19,10 @@ Both editions include the same tools. Choose just one. No archive extraction or 
 
 [Report a problem](https://github.com/mroolunn/folioshift-pdf/issues) · [All releases](https://github.com/mroolunn/folioshift-pdf/releases) · [Support development](https://buymeacoffee.com/oungmrooluw)
 
+### Code signing policy
+
+The [code signing policy](CODE_SIGNING.md) covers the portable EXE, the installer MSI and the app inside it. We plan to use the SignPath Foundation program for future releases. Version 1.1.4 remains unsigned. [View Windows builds and test results](https://github.com/mroolunn/folioshift-pdf/actions/workflows/windows.yml).
+
 ## FolioShift PDF 1.1.4 in Windows
 
 ![FolioShift PDF 1.1.4 showing a cropped signature on a sample project handover, with page thumbnails and the Sign tool visible](docs/screenshots/v1.1.4/workspace.png)

@@ -1,0 +1,22 @@
+<?xml version="1.0" encoding="utf-8"?>
+<artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+  <parameters>
+    <parameter name="version" required="true" />
+  </parameters>
+  <zip-file>
+    <pe-file path="FolioShift-PDF-Portable-x64.exe" product-name="FolioShift PDF"
+             product-version="${version}" file-version="${version}" original-filename="FolioShift-PDF-Portable-x64.exe">
+      <authenticode-sign />
+    </pe-file>
+    <msi-file path="FolioShift-PDF-Setup-x64.msi" subject="FolioShift PDF" author="FolioShift PDF">
+      <pe-file-set product-name="FolioShift PDF" product-version="${version}"
+                   file-version="${version}" original-filename="FolioShift PDF.exe">
+        <include path="**/FolioShift PDF.exe" min-matches="1" max-matches="1" />
+        <for-each>
+          <authenticode-sign />
+        </for-each>
+      </pe-file-set>
+      <authenticode-sign />
+    </msi-file>
+  </zip-file>
+</artifact-configuration>

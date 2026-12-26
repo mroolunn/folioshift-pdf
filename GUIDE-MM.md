@@ -2,6 +2,8 @@
 
 Windows x64 အတွက် အင်တာနက်မလိုဘဲ သုံးနိုင်တဲ့ PDF editor ဖြစ်ပါတယ်။ ဒီ build ကို code signing မလုပ်ထားပါ။
 
+Portable EXE နဲ့ Installer MSI နှစ်မျိုးလုံးအတွက် [Code signing policy](https://github.com/mroolunn/folioshift-pdf/blob/main/CODE_SIGNING.md) မှာ ထုတ်ဝေသူနဲ့ ဖိုင်စစ်ဆေးနည်းကို ဖတ်နိုင်ပါတယ်။ v1.1.4 ရဲ့ ဖိုင်စစ်ဆေးရန် SHA-256 တန်ဖိုးတွေကို [GitHub Release](https://github.com/mroolunn/folioshift-pdf/releases/tag/v1.1.4) မှာ ဖော်ပြထားပါတယ်။
+
 ## စတင်အသုံးပြုခြင်း
 
 1. Windows x64 အတွက် အောက်ပါဖိုင်နှစ်မျိုးထဲမှ တစ်မျိုးကို ရွေးပါ။ နှစ်မျိုးလုံးမှာ လုပ်ဆောင်ချက်အားလုံး အတူတူပါပဲ။
