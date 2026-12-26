@@ -3,6 +3,7 @@
 from dataclasses import dataclass
 from uuid import uuid4
 
+import text_markup
 from engine import letters, pdf, spans
 from selection import Object, replay, same, write_span
 
@@ -14,6 +15,7 @@ class Group:
     drawings: list
     ticks: list
     fields: list
+    markup: list
 
 
 def capture(data, number, objects):
@@ -45,6 +47,7 @@ def capture(data, number, objects):
                 }
                 attrs["checked"] = widget.field_value not in (None, False, "", "Off")
                 fields.append(attrs)
+        markup = [(a.type[0], rect) for a, rect, _ in text_markup.linked(page, text)]
         # Widget and ink appearances are handled separately above.
         doc.xref_set_key(page.xref, "Annots", "null")
         page = doc.reload_page(page)
@@ -55,7 +58,7 @@ def capture(data, number, objects):
         ]
         if any(not any(same(d["rect"], box) for d in drawings) for box in boxes):
             raise ValueError("Could not copy a drawing. Reselect the group.")
-        return Group(objects, text, drawings, ticks, fields)
+        return Group(objects, text, drawings, ticks, fields, markup)
 
 
 def placement(page, group, occupied, point):
@@ -127,6 +130,8 @@ def paste_group(data, number, group, occupied, point=None):
             replay(page, path, shift)
         for item in group.text:
             write_span(page, item, shift.tl)
+        for kind, rect in group.markup:
+            text_markup.add(page, kind, rect + shift)
         for strokes in group.ticks:
             annot = page.add_ink_annot(
                 [

@@ -1,10 +1,16 @@
 import os
+import re
 import tempfile
 from collections import Counter
 from pathlib import Path
 
 import pymupdf as pdf
 
+import form_fields
+import text_markup
+from pdf_text import TextLine, is_myanmar, optimized_copy
+
+form_field = form_fields.form_field
 pdf.TOOLS.set_small_glyph_heights(True)
 FONTS = {
     "Arial": "arial",
@@ -16,10 +22,13 @@ FONTS = {
     "Tahoma": "tahoma",
     "Segoe UI": "segoeui",
     "Georgia": "georgia",
+    "Myanmar Text": "mmrtext",
 }
 
 
 def match(s):
+    if is_myanmar(s.get("text", "")):
+        return "Myanmar Text"
     name = s["font"].lower().replace(" ", "").split("+")[-1]
     fallback = (
         "Courier New"
@@ -32,6 +41,8 @@ def match(s):
 
 
 def face(f, b, i):
+    if f == "Myanmar Text" and i:
+        raise ValueError("Myanmar Text has no italic style. Turn off Italic.")
     root = FONTS[f]
     suffix = ("", "b", "i", "z")[b + 2 * i]
     if f in ("Arial", "Times New Roman", "Courier New"):
@@ -77,6 +88,94 @@ def letters(items):
     return Counter(c for s in items for c in s["text"] if not c.isspace())
 
 
+def text_line(value, family, bold, italic):
+    if is_myanmar(value):
+        family = "Myanmar Text"
+    return TextLine(value, face(family, bold, italic))
+
+
+def _rgb(color):
+    return tuple(int(color[j : j + 2], 16) / 255 for j in (1, 3, 5))
+
+
+def _contents(page, refs):
+    page.parent.xref_set_key(
+        page.xref, "Contents", "[" + " ".join(f"{ref} 0 R" for ref in refs) + "]"
+    )
+
+
+# A common flat PDF contains one font setup followed by independent,
+# absolutely positioned text objects. Only split this strict subset. An
+# arbitrary content stream may share transformations, clips or graphics state.
+_FONT = re.compile(rb"1 0 0 1 0 0 cm\s+BT (/[A-Za-z0-9._-]+ [\d.]+ Tf [\d.]+ TL) ET")
+_LINE = re.compile(rb"BT (1 0 0 1 [-\d.]+ [-\d.]+ Tm \((?:[^()\\]|\\.)*\) Tj T\*) ET")
+
+
+def _isolate_lines(page):
+    original = page.get_contents()
+    if len(original) != 1:
+        return
+    doc = page.parent
+    raw = doc.xref_stream(original[0])
+    if len(raw) > 512000:
+        return
+    lines = raw.strip().splitlines()
+    if not 3 <= len(lines) <= 257:
+        return
+    setup = _FONT.fullmatch(lines[0].strip())
+    if not setup:
+        return
+    commands = [_LINE.fullmatch(line.strip()) for line in lines[1:]]
+    if not all(commands):
+        return
+
+    def snapshot():
+        m = pdf.Matrix(1, 1)
+        if max(page.rect.width, page.rect.height) > 1400:
+            z = 1400 / max(page.rect.width, page.rect.height)
+            m = pdf.Matrix(z, z)
+        return (
+            [(s["text"], s["origin"], s["bbox"]) for s in spans(page)],
+            page.get_pixmap(matrix=m, annots=False).samples,
+        )
+
+    before = snapshot()
+    refs = []
+    for cmd in commands:
+        ref = doc.get_new_xref()
+        doc.update_object(ref, "<<>>")
+        doc.update_stream(ref, b"q\nBT\n" + setup[1] + b"\n" + cmd[1] + b"\nET\nQ\n")
+        refs.append(ref)
+    _contents(page, refs)
+    if before != snapshot():
+        _contents(page, original)
+
+
+def _remove_standalone(page, selected, remaining):
+    """Keep logical order when the selected line has its own isolated stream."""
+    doc, refs = page.parent, page.get_contents()
+    if len(refs) > 256:
+        return None
+    expected = [(s["text"], s["origin"]) for s in remaining]
+    for idx, ref in enumerate(refs):
+        raw = doc.xref_stream(ref).strip()
+        if not (raw.startswith(b"q\nBT\n") and raw.endswith(b"ET\nQ")):
+            continue
+        try:
+            _contents(page, [ref])
+            isolated = list(spans(page))
+            if len(isolated) != 1 or isolated[0]["text"] != selected["text"]:
+                continue
+            if any(kind != "fill-text" for kind, _ in page.get_bboxlog()):
+                continue
+            _contents(page, refs[:idx] + refs[idx + 1 :])
+            if [(s["text"], s["origin"]) for s in spans(page)] == expected:
+                return idx
+        finally:
+            _contents(page, refs)
+    return None
+
+
 def change(data, n, k, value, f, size, b, i, color, fit):
     with pdf.open(stream=data, filetype="pdf") as doc:
         p = doc[n]
@@ -92,17 +191,8 @@ def change(data, n, k, value, f, size, b, i, color, fit):
         pt = pdf.Point(s["origin"])
         bounds = p.rect * p.derotation_matrix
         if value.strip():
-            if any(0x590 <= ord(c) <= 0x109F for c in value):
-                raise ValueError(
-                    "This script requires complex text shaping, which is unavailable in this editor."
-                )
-            path = face(f, b, i)
-            font = pdf.Font(fontfile=path)
-            if any(not font.has_glyph(ord(c)) for c in value):
-                raise ValueError(
-                    "This font lacks a character. Please choose another font."
-                )
-            width = font.text_length(value, fontsize=size)
+            line = text_line(value, f, b, i)
+            width = line.width * size
             if fit and width > box.width:
                 size *= box.width / width
                 if size < 3:
@@ -112,13 +202,15 @@ def change(data, n, k, value, f, size, b, i, color, fit):
             area = pdf.Rect(
                 pt.x,
                 pt.y - size * 0.7,
-                pt.x + font.text_length(value, fontsize=size),
+                pt.x + line.width * size,
                 pt.y + size * 0.13,
             )
             if not bounds.contains(area):
                 raise ValueError(
                     "The text would go outside the page. Shorten it or reduce the size."
                 )
+            if any(area.intersects(w.rect) for w in p.widgets()):
+                raise ValueError("This would cover a form field. Shorten the text.")
             for other in items:
                 overlap = area & pdf.Rect(other["bbox"])
                 if overlap.width > 1 and overlap.height > size * 0.2:
@@ -139,23 +231,46 @@ def change(data, n, k, value, f, size, b, i, color, fit):
             raise ValueError(
                 "Editing linked text could remove the link. This selection is protected."
             )
-        p.add_redact_annot(band, fill=False, cross_out=False)
-        p.apply_redactions(images=0, graphics=0, text=0)
+        has_marks = any(text_markup.linked(p, [s]))
+        if has_marks and not value.strip():
+            text_markup.retarget(p, [s], [None])
+        _isolate_lines(p)
+        position = _remove_standalone(p, s, items)
+        if position is not None:
+            refs = p.get_contents()
+            refs.pop(position)
+            _contents(p, refs)
+        else:
+            p.add_redact_annot(band, fill=False, cross_out=False)
+            p.apply_redactions(images=0, graphics=0, text=0)
         expected = letters(items)
         if letters(spans(p)) != expected:
             raise ValueError(
                 "Could not isolate this selection from nearby text. No change was made."
             )
         if value.strip():
-            name = "Edit" + Path(path).stem
-            p.insert_text(
-                pt,
-                value,
-                fontname=name,
-                fontfile=path,
-                fontsize=size,
-                color=tuple(int(color[j : j + 2], 16) / 255 for j in (1, 3, 5)),
+            # For a flattened multi-line stream, put the first replacement
+            # back first only if no page artwork could cover the new text.
+            prepend = (
+                position is None
+                and k == 0
+                and not any(
+                    kind != "fill-text" and pdf.Rect(rect).intersects(area)
+                    for kind, rect in p.get_bboxlog()
+                )
             )
+            line.insert(p, pt, size, _rgb(color), overlay=not prepend)
+            if position is not None:
+                content = p.get_contents()
+                content.insert(position, content.pop())
+                _contents(p, content)
+            if has_marks:
+                replacement = min(
+                    spans(p), key=lambda item: abs(pdf.Point(item["origin"]) - pt)
+                )
+                if abs(pdf.Point(replacement["origin"]) - pt) > 1:
+                    raise ValueError("Could not relocate the mark on this line.")
+                text_markup.retarget(p, [s], [pdf.Rect(replacement["bbox"])])
             expected.update(c for c in value if not c.isspace())
         result = doc.tobytes(garbage=3, deflate=True)
     with pdf.open(stream=result, filetype="pdf") as check:
@@ -166,16 +281,17 @@ def change(data, n, k, value, f, size, b, i, color, fit):
 
 def save_copy(data, source, target):
     if target.resolve() == source.resolve() or (
-        target.exists() and target.samefile(source)
+        target.exists() and source.exists() and target.samefile(source)
     ):
         raise ValueError("Choose a different file name to preserve the original.")
     with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as out:
         tmp = Path(out.name)
         try:
-            out.write(data)
+            out.write(optimized_copy(data))
             out.close()
             with pdf.open(tmp, filetype="pdf") as check:
-                assert len(check)
+                if not check.is_pdf or not len(check):
+                    raise ValueError("The saved copy could not be verified.")
             os.replace(tmp, target)
         finally:
             tmp.unlink(missing_ok=True)
@@ -238,35 +354,35 @@ def place(data, n, kind, xy, options=None):
     with pdf.open(stream=data, filetype="pdf") as doc:
         p = doc[n]
         pt = pdf.Point(*xy) * p.derotation_matrix
+        if kind in ("Add tick", "Fill form"):
+            updated = form_fields.fill_at(p, pt, kind, options)
+            if updated is not None:
+                return updated
         if kind == "Add text":
             value, f, size, b, i, color, _ = options
             if not value.strip():
                 return data
-            path = face(f, b, i)
-            font = pdf.Font(fontfile=path)
-            if any(
-                not font.has_glyph(ord(c)) or 0x590 <= ord(c) <= 0x109F for c in value
-            ):
-                raise ValueError("Choose a supported font and script.")
+            line = text_line(value, f, b, i)
             x, y = xy
-            width = font.text_length(value, fontsize=size)
+            width = line.width * size
             if (
-                x + width > p.rect.width
+                x < 0
+                or x + width > p.rect.width
                 or y - size * 0.8 < 0
                 or y + size * 0.25 > p.rect.height
             ):
                 raise ValueError(
                     "Text goes outside the page. Reduce the size or move the starting point."
                 )
-            p.insert_text(
-                pt,
-                value,
-                fontfile=path,
-                fontname="Edit" + Path(path).stem,
-                fontsize=size,
-                rotate=p.rotation,
-                color=tuple(int(color[j : j + 2], 16) / 255 for j in (1, 3, 5)),
+            area = (
+                pdf.Rect(x, y - size * 0.8, x + width, y + size * 0.25)
+                * p.derotation_matrix
             )
+            if any(area.intersects(w.rect) for w in p.widgets()):
+                raise ValueError("Use Fill form instead of drawing text over a field.")
+            if any(area.intersects(pdf.Rect(s["bbox"])) for s in spans(p)):
+                raise ValueError("This would cover existing text. Choose a clear area.")
+            line.insert(p, pt, size, _rgb(color), rotate=p.rotation)
         elif kind == "Highlight":
             rect = pdf.Rect(options)
             existing = next(
@@ -286,10 +402,8 @@ def place(data, n, kind, xy, options=None):
             if existing:
                 p.delete_annot(existing)
             else:
-                annot = p.add_highlight_annot(rect)
-                annot.set_info(subject="PDF Editor highlight")
-                annot.update()
-        else:
+                text_markup.add(p, pdf.PDF_ANNOT_HIGHLIGHT, rect)
+        elif kind == "Add tick":
             existing = next(
                 (
                     a
@@ -316,4 +430,6 @@ def place(data, n, kind, xy, options=None):
                 annot.set_border(width=1.7)
                 annot.set_colors(stroke=(0.03, 0.28, 0.62))
                 annot.update()
+        else:
+            raise ValueError("Choose a supported tool.")
         return doc.tobytes(garbage=3, deflate=True)

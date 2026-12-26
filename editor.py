@@ -1,6 +1,7 @@
+import json
 import sys
 
-from PySide6.QtCore import QRectF, QSize, Qt, QTimer
+from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer
 from PySide6.QtGui import (
     QColor,
     QFont,
@@ -9,11 +10,11 @@ from PySide6.QtGui import (
     QImage,
     QKeySequence,
     QPainter,
+    QPen,
     QPixmap,
     QShortcut,
 )
 from PySide6.QtWidgets import (
-    QAbstractItemView,
     QApplication,
     QCheckBox,
     QColorDialog,
@@ -23,17 +24,19 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
-    QListWidget,
     QListWidgetItem,
     QMenu,
     QMessageBox,
     QPushButton,
     QScrollArea,
-    QSpinBox,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
 
+import document_tools as docs
+import engine
+from actions import Actions
 from engine import (
     FONTS,
     Path,
@@ -47,31 +50,12 @@ from engine import (
     spans,
     tempfile,
 )
+from form_fields import locked
 from interactions import Selection
+from studio import stylesheet
+from workspace_ui import fit_header, setup
 
-style = """
-QWidget {font: 10pt 'Segoe UI'; color:#20344a; background:#ffffff}
-QLabel {background:transparent}
-QLabel#title {font: 600 21pt 'Segoe UI';color:#172f4b}
-QLabel#brand {font: 700 12pt 'Segoe UI';color:#143583}
-QPushButton,QLineEdit,QSpinBox,QDoubleSpinBox,QComboBox {background:white;border:1px solid #ced7e0;
-border-radius:6px;padding:7px 10px}
-QPushButton:hover {background:#eff8f6;border-color:#378876}
-QPushButton#tool {text-align:left; padding:10px 12px; border:1px solid transparent;background:transparent}
-QPushButton#tool:hover {background:#e7edf3}
-QPushButton#tool:checked {background:#e1ecff;color:#1246c4;border-color:#b4ccff;font-weight:600}
-QLabel#group {color:#566b7c;font-size:9pt;font-weight:600;padding:8px}
-QPushButton#delete {color:#ac2637;border-color:#e9a3ad}
-QPushButton#delete:hover {background:#ffe9ec}
-QPushButton#delete:checked {background:#ac2637;color:white}
-QPushButton#primary {color:white;background:#2454de;border-color:#2454de;font-weight:600;padding:8px 18px}
-QPushButton#primary:hover {background:#153ead}
-QPushButton:disabled,QPushButton#primary:disabled {color:#93a3b4;background:#edf1f6;border-color:#e4e6ec}
-QScrollArea,QScrollArea>QWidget>QWidget {background:#e4e6ec;border:none}
-QListWidget {background:#f1f3f8;border:none;border-radius:6px}
-QListWidget::item:selected {background:#d9e6ff;color:#133c99;border:1px solid #426de5;border-radius:6px}
-QLineEdit:focus {border:1px solid #2454de}
-"""
+style = stylesheet()
 
 
 def label(text, name=""):
@@ -187,7 +171,15 @@ class InlineEdit(QWidget):
             r = self.win.canvas.boxes[self.selection]
         self.paint.setStyleSheet("border-bottom:4px solid " + self.color.name())
         px = max(10, round(self.points.value() * self.win.scale))
-        font = QFont(self.family.currentText())
+        family = self.family.currentText()
+        if engine.is_myanmar(self.line.text()):
+            family = "Myanmar Text"
+            if (
+                self.family.findText(family) >= 0
+                and self.family.currentText() != family
+            ):
+                self.family.setCurrentText(family)
+        font = QFont(family)
         font.setBold(self.bold.isChecked())
         font.setItalic(self.italic.isChecked())
         font.setPixelSize(px)
@@ -287,6 +279,11 @@ class ReaderView(QScrollArea):
         super().__init__()
         self.win = win
 
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if getattr(self.win, "data", None) and self.win.fit_mode is not None:
+            self.win.fit_timer.start(0)
+
     def wheelEvent(self, e):
         win = self.win
         if e.modifiers() & Qt.ControlModifier:
@@ -321,7 +318,53 @@ class Canvas(QLabel):
         self.targets = []
         self.markhit = None
 
+    def event(self, e):
+        if self.win.mode == "Fill form" and e.type() == QEvent.KeyPress:
+            if e.key() in (Qt.Key_Tab, Qt.Key_Backtab) and self.win.fields:
+                w = self.win
+                backward = e.key() == Qt.Key_Backtab or bool(
+                    e.modifiers() & Qt.ShiftModifier
+                )
+                i = w.field_index
+                if i < 0 and backward:
+                    i = 0
+                for _ in range(len(w.fields)):
+                    i += -1 if backward else 1
+                    if not 0 <= i < len(w.fields):
+                        w.field_index = -1
+                        self.update()
+                        return super().event(e)
+                    if not w.fields[i][1]:
+                        w.field_index = i
+                        pt = w.fields[i][0].center()
+                        w.view.ensureVisible(round(pt.x()), round(pt.y()), 80, 80)
+                        self.update()
+                        return True
+            if (
+                e.key() in (Qt.Key_Space, Qt.Key_Return, Qt.Key_Enter)
+                and self.win.field_index >= 0
+            ):
+                pt = self.win.fields[self.win.field_index][0].center() / self.win.scale
+                self.win.click_tool("Fill form", (pt.x(), pt.y()))
+                return True
+        return super().event(e)
+
     def contextMenuEvent(self, event):
+        if self.win.mode == "Read":
+            menu = QMenu(self)
+            pt = event.pos()
+            k = next((i for i, r in enumerate(self.boxes) if r.contains(pt)), None)
+            line = menu.addAction("Copy text")
+            line.setEnabled(k is not None and self.win.copy_allowed)
+            whole = menu.addAction("Copy page text")
+            whole.setEnabled(self.win.copy_allowed and bool(self.win.items))
+            action = menu.exec(event.globalPos())
+            if action is line and k is not None and self.win.copy_allowed:
+                QApplication.clipboard().setText(self.win.items[k]["text"])
+            elif action is whole and self.win.copy_allowed:
+                with pdf.open(stream=self.win.data, filetype="pdf") as d:
+                    QApplication.clipboard().setText(d[self.win.n].get_text(sort=True))
+            return
         if self.win.mode != "Select & move":
             return super().contextMenuEvent(event)
         menu = QMenu(self)
@@ -338,6 +381,14 @@ class Canvas(QLabel):
             )
 
     def keyPressEvent(self, e):
+        if self.win.pending_sign and e.key() in (
+            Qt.Key_Plus,
+            Qt.Key_Equal,
+            Qt.Key_Minus,
+        ):
+            self.win.pending_sign.resize(1 / 1.1 if e.key() == Qt.Key_Minus else 1.1)
+            self.win.instructions()
+            return
         if self.win.mode == "Select & move" and self.select.key(e):
             return
         super().keyPressEvent(e)
@@ -346,6 +397,9 @@ class Canvas(QLabel):
         if self.win.mode == "Select & move":
             return self.select.move(e)
         self.markhit = None
+        if self.win.pending_sign:
+            self.win.pending_sign.position = e.position()
+            self.update()
         if self.win.mode == "Read":
             self.hit = None
             self.setCursor(Qt.ClosedHandCursor if self.drag else Qt.OpenHandCursor)
@@ -358,7 +412,14 @@ class Canvas(QLabel):
                 ]:
                     bar.setValue(bar.value() - round(step))
             return
-        if self.win.mode in ("Add text", "Add tick"):
+        if self.win.mode in (
+            "Add text",
+            "Add tick",
+            "Sign",
+            "Comment",
+            "Fill form",
+            "Image",
+        ):
             self.hit = None
             self.setCursor(Qt.CrossCursor)
             return
@@ -380,6 +441,8 @@ class Canvas(QLabel):
         self.update()
 
     def leaveEvent(self, e):
+        if self.win.pending_sign:
+            self.win.pending_sign.position = None
         self.update()
 
     def mouseReleaseEvent(self, e):
@@ -397,13 +460,43 @@ class Canvas(QLabel):
         self.mouseMoveEvent(e)
         mode = self.win.mode
         if mode == "Read":
+            xy = pdf.Point(
+                e.position().x() / self.win.scale, e.position().y() / self.win.scale
+            )
+            for r, dest in self.win.internal_links:
+                if xy in r:
+                    self.win.page(dest)
+                    return
             self.drag = e.globalPosition()
             self.setCursor(Qt.ClosedHandCursor)
             return
         if mode == "Add text":
             self.win.edit.start(-1, e.position().toPoint())
             return
-        if mode in ("Add tick", "Highlight"):
+        if mode in (
+            "Add tick",
+            "Fill form",
+            "Comment",
+            "Underline",
+            "Strikeout",
+            "Image",
+            "Sign",
+        ):
+            xy = (e.position().x() / self.win.scale, e.position().y() / self.win.scale)
+            if mode == "Fill form":
+                self.win.field_index = next(
+                    (
+                        i
+                        for i, (rect, _) in enumerate(self.win.fields)
+                        if rect.contains(e.position())
+                    ),
+                    -1,
+                )
+                self.setFocus()
+                self.update()
+            self.win.click_tool(mode, xy)
+            return
+        if mode == "Highlight":
             if mode == "Highlight" and self.hit is None:
                 return
             options = self.win.items[self.hit]["bbox"] if mode == "Highlight" else None
@@ -431,14 +524,26 @@ class Canvas(QLabel):
 
     def paintEvent(self, e):
         super().paintEvent(e)
-        if self.win.mode == "Select & move":
-            return self.select.paint()
         if self.win.found is not None:
             painter = QPainter(self)
             painter.setBrush(QColor(255, 177, 0, 95))
             painter.setPen(QColor("#bf7900"))
             painter.drawRect(self.win.found)
             painter.end()
+        if self.win.pending_sign:
+            return self.win.pending_sign.paint(self, self.win.scale)
+        if self.win.mode == "Select & move":
+            return self.select.paint()
+        if self.win.mode == "Fill form":
+            painter = QPainter(self)
+            for i, (rect, disabled) in enumerate(self.win.fields):
+                color = QColor("#697c95" if disabled else "#08695f")
+                painter.setPen(QPen(color, 2 if i == self.win.field_index else 1))
+                color.setAlpha(28)
+                painter.setBrush(color)
+                painter.drawRoundedRect(rect, 2, 2)
+            painter.end()
+            return
         if self.win.marktool.isChecked():
             painter = QPainter(self)
             for k, r in enumerate(self.targets):
@@ -459,195 +564,100 @@ class Canvas(QLabel):
             painter.end()
 
 
-class Window(QWidget):
+class Window(Actions, QWidget):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("FolioShift PDF")
-        self.setWindowIcon(QIcon(str(Path(__file__).with_name("folioshift.ico"))))
-        self.resize(1240, 850)
-        self.mode = "Read"
-        self.found = None
-        self.searchkey = None
-        self.buttons = {}
-        self.setAcceptDrops(True)
-        self.data = self.saved = None
-        self.past = []
-        self.future = []
-        v = QVBoxLayout(self)
-        v.setContentsMargins(16, 12, 16, 12)
-        v.setSpacing(12)
-        self.undo = button("Undo", lambda: self.history(self.past, self.future))
-        self.redo = button("Redo", lambda: self.history(self.future, self.past))
-        self.save = button("Save a copy", self.export, True)
-        self.panel = QWidget()
-        self.panel.setFixedWidth(178)
-        rail = QVBoxLayout(self.panel)
-        rail.setContentsMargins(0, 0, 5, 0)
-        rail.setSpacing(4)
-        for group, names in [
-            ("VIEW", ["Read"]),
-            ("EDIT PDF", ["Select & move", "Edit text", "Add text", "Delete text"]),
-            ("MARK UP", ["Highlight", "Add tick", "Remove marks"]),
-        ]:
-            header = label(group, "group")
-            header.setAlignment(Qt.AlignLeft)
-            rail.addWidget(header)
-            for name in names:
-                b = button(name, lambda tool=name: self.select_tool(tool))
-                b.setText(name.replace("&", "&&"))
-                glyphs = {
-                    "Read": "☷",
-                    "Select & move": "✥",
-                    "Edit text": "✎",
-                    "Add text": "T+",
-                    "Delete text": "T−",
-                    "Highlight": "▰",
-                    "Add tick": "✓",
-                    "Remove marks": "⊟",
-                }
-                b.setText(glyphs[name] + "    " + b.text())
-                b.setObjectName("tool")
-                b.setCheckable(True)
-                rail.addWidget(b)
-                self.buttons[name] = b
-        self.count_label = label("0 selected", "group")
-        self.delete_group = button(
-            "Delete selection", lambda: self.canvas.select.commit()
+        setup(self, label, button, Canvas, ReaderView, InlineEdit)
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "controls"):
+            fit_header(self)
+            if (
+                self.panel.isVisible()
+                and event.size().height() < event.oldSize().height()
+            ):
+                self.panel.ensureWidgetVisible(self.buttons[self.mode], 0, 12)
+
+    def recent_menu(self):
+        if not self.workspace:
+            return
+        m = QMenu(self)
+        for path in self.workspace.recents:
+            m.addAction(str(path).replace("&", "&&")).setData(str(path))
+        m.addSeparator()
+        clear = m.addAction("Clear this session's history")
+        sel = m.exec(self.recent.mapToGlobal(self.recent.rect().bottomLeft()))
+        if sel is clear:
+            self.workspace.recents.clear()
+            self.recent.hide()
+        elif sel:
+            self.route_open(sel.data())
+
+    def navigate(self):
+        if not self.data or not self.edit.apply():
+            return
+        menu = QMenu(self)
+        with pdf.open(stream=self.data, filetype="pdf") as doc:
+            for level, title, num in doc.get_toc():
+                if num > 0:
+                    text = "  " * min(level - 1, 5) + title.replace("&", "&&")
+                    menu.addAction(text).setData((num - 1, None))
+            if menu.isEmpty():
+                menu.addAction("No bookmarks").setEnabled(False)
+            menu.addSeparator()
+            notes = 0
+            for page in doc:
+                for annot in page.annots():
+                    note = annot.info.get("content", "")
+                    if note:
+                        title = self.fontMetrics().elidedText(
+                            note.replace("\n", " "), Qt.ElideRight, 320
+                        )
+                        menu.addAction(
+                            f"Page {page.number + 1} · " + title.replace("&", "&&")
+                        ).setData((page.number, note))
+                        notes += 1
+            if not notes:
+                menu.addAction("No comments").setEnabled(False)
+        choice = menu.exec(self.browse.mapToGlobal(self.browse.rect().bottomLeft()))
+        if choice:
+            n, note = choice.data()
+            self.page(n)
+            if note:
+                box = QMessageBox(self)
+                box.setWindowTitle(f"Comment · Page {n + 1}")
+                box.setTextFormat(Qt.PlainText)
+                box.setText(note)
+                box.exec()
+
+    def toggle_panel(self):
+        self.panel.setVisible(self.panel.isHidden())
+
+    def open_copy(self):
+        if self.last_copy:
+            self.route_open(self.last_copy)
+
+    def route_open(self, path, initial=None, inputs=()):
+        if self.workspace:
+            self.workspace.open_doc(path, initial, inputs)
+        else:
+            self.load(path, initial, inputs)
+
+    def refit(self):
+        if not self.data or self.fit_mode is None or self.edit.selection is not None:
+            return
+        width = self.view.width() - 22
+        height = self.view.height() - 12
+        scale = (
+            width / self.width_pt
+            if self.fit_mode == 0
+            else min(width / self.width_pt, height / self.height_pt)
         )
-        self.delete_group.setObjectName("delete")
-        self.copy_group = button("Copy", lambda: self.canvas.select.copy())
-        self.paste_group = button("Paste", lambda: self.canvas.select.paste())
-        self.copy_group.setToolTip("Copy selected objects (Ctrl+C)")
-        self.paste_group.setToolTip("Paste on this page (Ctrl+V)")
-        self.clipbar = QWidget()
-        cliprow = QHBoxLayout(self.clipbar)
-        cliprow.setContentsMargins(0, 0, 0, 0)
-        cliprow.addWidget(self.copy_group)
-        cliprow.addWidget(self.paste_group)
-        for control in [self.count_label, self.clipbar, self.delete_group]:
-            rail.addWidget(control)
-            control.hide()
-        rail.addStretch()
-        self.panel.hide()
-        self.marktool = self.buttons["Remove marks"]
-        self.erase = self.buttons["Delete text"]
-        self.findbox = QLineEdit()
-        self.findbox.setPlaceholderText("Find in document   Ctrl+F")
-        self.findbox.setFixedWidth(210)
-        self.findbox.returnPressed.connect(lambda: self.search(1))
-        self.findbox.textEdited.connect(self.clear_search)
-        self.findbar = QWidget()
-        fb = QHBoxLayout(self.findbar)
-        fb.setContentsMargins(0, 0, 0, 0)
-        for widget in [
-            self.findbox,
-            button("Previous", lambda: self.search(-1)),
-            button("Next", lambda: self.search(1)),
-        ]:
-            fb.addWidget(widget)
-        self.findbar.hide()
-        QShortcut(QKeySequence("Esc"), self, activated=self.escape)
-        QShortcut(QKeySequence("Ctrl+F"), self, activated=self.focus_search)
-        QShortcut(
-            QKeySequence("PgDown"),
-            self,
-            activated=lambda: self.data and self.page(self.n + 1),
-        )
-        QShortcut(
-            QKeySequence("PgUp"),
-            self,
-            activated=lambda: self.data and self.page(self.n - 1),
-        )
-        logo = label("")
-        logo.setPixmap(self.windowIcon().pixmap(32, 32))
-        self.pagesbutton = button("Pages", self.show_pages)
-        self.pagesbutton.setCheckable(True)
-        self.pagesbutton.hide()
-        row(
-            v,
-            logo,
-            label("FolioShift PDF", "brand"),
-            button("Open PDF", self.pick),
-            self.pagesbutton,
-            None,
-            self.findbar,
-            None,
-            self.undo,
-            self.redo,
-            self.save,
-        )
-        self.home = QWidget()
-        h = QVBoxLayout(self.home)
-        h.setSpacing(18)
-        h.addStretch()
-        h.addWidget(label("READ   /   EDIT   /   MARK UP", "brand"))
-        h.addWidget(label("Drop a PDF here", "title"))
-        h.addWidget(
-            label("Open a document to read, search, edit text or mark up a form.")
-        )
-        row(h, None, button("Choose a PDF", self.pick, True), None)
-        h.addWidget(
-            label("Files stay on this computer. Image-only scans require OCR first.")
-        )
-        h.addStretch()
-        v.addWidget(self.home, 1)
-        self.view = ReaderView(self)
-        self.view.setAlignment(Qt.AlignCenter)
-        self.canvas = Canvas(self)
-        self.view.setWidget(self.canvas)
-        self.edit = InlineEdit(self)
-        v.insertWidget(1, self.edit)
-        body = QHBoxLayout()
-        body.addWidget(self.panel)
-        body.addWidget(self.view, 1)
-        self.pages = QListWidget()
-        self.pages.setFixedWidth(152)
-        self.pages.setIconSize(QSize(92, 116))
-        self.pages.setSpacing(5)
-        self.pages.setVerticalScrollMode(QAbstractItemView.ScrollPerPixel)
-        self.pages.itemClicked.connect(lambda item: self.page(self.pages.row(item)))
-        self.pages.verticalScrollBar().valueChanged.connect(self.thumbnails)
-        self.pages.hide()
-        body.addWidget(self.pages)
-        v.addLayout(body, 1)
-        self.tools = QWidget()
-        bar = QVBoxLayout(self.tools)
-        bar.setContentsMargins(0, 0, 0, 0)
-        self.num = QSpinBox()
-        self.num.setKeyboardTracking(False)
-        self.num.editingFinished.connect(self.finish_page_entry)
-        self.num.valueChanged.connect(lambda x: self.page(x - 1))
-        self.total = label("")
-        self.percent = label("")
-        row(
-            bar,
-            None,
-            button("‹", lambda: self.page(self.n - 1)),
-            self.num,
-            self.total,
-            button("›", lambda: self.page(self.n + 1)),
-            None,
-            button("−", lambda: self.zoom(0.8)),
-            self.percent,
-            button("+", lambda: self.zoom(1.25)),
-            button("Fit width", lambda: self.zoom(0)),
-            button("Fit page", lambda: self.zoom(-1)),
-            None,
-        )
-        v.addWidget(self.tools)
-        self.status = label("")
-        v.addWidget(self.status)
-        for w in (self.tools, self.view, self.status):
-            w.hide()
-        for w in (self.undo, self.redo, self.save):
-            w.setEnabled(False)
-        for key, fn in [
-            ("Ctrl+O", self.pick),
-            ("Ctrl+S", self.save.click),
-            ("Ctrl+Z", self.undo.click),
-            ("Ctrl+Y", self.redo.click),
-        ]:
-            QShortcut(QKeySequence(key), self, activated=fn)
+        scale = max(0.15, min(scale, 6, 5000 / max(self.width_pt, self.height_pt)))
+        if abs(scale - self.scale) > 0.0001:
+            self.scale = scale
+            self.render()
 
     def keyPressEvent(self, event):
         if self.mode == "Select & move" and event.modifiers() & Qt.ControlModifier:
@@ -661,6 +671,7 @@ class Window(QWidget):
 
     def show_pages(self):
         self.pages.setVisible(self.pagesbutton.isChecked())
+        self.fit_timer.start(0)
         if self.pagesbutton.isChecked():
             self.pages.scrollToItem(self.pages.item(self.n))
             QTimer.singleShot(0, self.thumbnails)
@@ -668,7 +679,10 @@ class Window(QWidget):
     def thumbnails(self):
         if not self.pages.isVisible() or self.pages.count() != self.count:
             return
-        first = max(0, self.pages.verticalScrollBar().value() // 138 - 2)
+        if not self.count:
+            return
+        stride = self.pages.item(0).sizeHint().height() + 2 * self.pages.spacing()
+        first = max(0, self.pages.verticalScrollBar().value() // stride - 2)
         last = min(self.count, first + self.pages.height() // 120 + 8)
         with pdf.open(stream=self.data, filetype="pdf") as doc:
             for i in set(range(first, last)) | {self.n}:
@@ -685,34 +699,54 @@ class Window(QWidget):
                         QImage.Format_RGB888,
                     ).copy()
                     item.setIcon(QIcon(QPixmap.fromImage(img)))
+                    self.cached_icons.add(i)
 
     def select_tool(self, name):
         if name == "Delete text" and self.edit.selection is not None:
             self.edit.delete_text()
             name = self.mode
         elif not self.edit.apply():
-            name = self.mode
+            for tool, b in self.buttons.items():
+                b.setChecked(tool == self.mode)
+            return
         if self.readonly:
             name = "Read"
         self.mode = name
+        if name != "Sign":
+            self.pending_sign = None
         self.canvas.select.reset()
         self.canvas.select.refresh()
         for control in (self.count_label, self.clipbar, self.delete_group):
             control.setVisible(name == "Select & move")
-        if name == "Select & move":
+        if name in ("Select & move", "Fill form", "Read"):
             self.canvas.setFocus()
         for tool, b in self.buttons.items():
             b.setChecked(tool == name)
         self.canvas.hit = self.canvas.markhit = self.canvas.drag = None
         self.canvas.unsetCursor()
         self.edit.setVisible(name in ("Edit text", "Add text"))
+        if self.panel.isVisible():
+            self.panel.ensureWidgetVisible(self.buttons[name], 0, 16)
         self.instructions()
 
     def escape(self):
         if not self.data:
             return
+        if self.pending_sign:
+            self.select_tool("Read")
+            return
+        if self.worker is not None:
+            self.clear_search()
+            self.status.setText("Search cancelled")
+            return
         if self.edit.selection is not None:
             self.edit.cancel()
+            return
+        if self.findbox.hasFocus():
+            self.clear_search()
+            self.findbox.clear()
+            self.canvas.setFocus()
+            self.instructions()
             return
         if self.mode == "Select & move" and self.canvas.select.ids:
             self.canvas.select.reset()
@@ -728,11 +762,15 @@ class Window(QWidget):
             self.findbox.selectAll()
 
     def clear_search(self):
+        self.cancel_worker()
         self.searchkey = None
+        self.hit_rect = None
         self.found = None
         self.canvas.update()
 
     def search(self, step):
+        if self.placing_signature():
+            return
         if not self.edit.apply():
             return
         term = self.findbox.text().strip()
@@ -741,26 +779,36 @@ class Window(QWidget):
             return
         key = (id(self.data), term)
         if self.searchkey != key:
-            with pdf.open(stream=self.data, filetype="pdf") as doc:
-                self.results = [
-                    (p.number, r * p.rotation_matrix)
-                    for p in doc
-                    for r in p.search_for(term)
-                ]
-            self.searchkey = key
-            self.index = next(
-                (j for j, (n, r) in enumerate(self.results) if n >= self.n), 0
-            )
-            if step < 0:
-                self.index -= 1
-        else:
-            self.index += step
+            if self.count >= 40:
+                return self.start_search(term, step, key)
+            try:
+                hits = docs.find_hits(self.data, term)
+            except Exception as e:
+                self.status.setText(str(e))
+                return
+            return self.use_hits(hits, step, key)
+        self.index += step
+        self.show_hit()
+
+    def use_hits(self, hits, step, key):
+        self.results = [(n, pdf.Rect(r)) for n, r in hits]
+        self.searchkey = key
+        self.index = next(
+            (j for j, (n, r) in enumerate(self.results) if n >= self.n), 0
+        )
+        if step < 0:
+            self.index -= 1
+        self.show_hit()
+
+    def show_hit(self):
+
         if not self.results:
             self.status.setText("No matches found")
             return
         self.index %= len(self.results)
         n, r = self.results[self.index]
         self.page(n)
+        self.hit_rect = (n, r)
         r = r * pdf.Matrix(self.scale, self.scale)
         self.found = QRectF(r.x0, r.y0, r.width, r.height)
         self.view.ensureVisible(round(r.x0), round(r.y0), 80, 100)
@@ -786,40 +834,45 @@ class Window(QWidget):
     def pick(self):
         path = QFileDialog.getOpenFileName(self, "Open PDF", "", "PDF files (*.pdf)")[0]
         if path:
-            self.load(path)
+            self.route_open(path)
 
     def discard(self):
         if not self.edit.apply():
             return False
-        return (
-            self.data is self.saved
-            or QMessageBox.question(
-                self,
-                "Unsaved edits",
-                "Discard your unsaved changes?",
-                QMessageBox.Yes | QMessageBox.No,
-                QMessageBox.No,
-            )
-            == QMessageBox.Yes
+        if self.data is self.saved:
+            return True
+        choice = QMessageBox.question(
+            self,
+            "Unsaved changes",
+            f"Save a copy of {self.source.name} before closing?",
+            QMessageBox.Save | QMessageBox.Discard | QMessageBox.Cancel,
+            QMessageBox.Save,
         )
+        if choice == QMessageBox.Save:
+            return bool(self.export())
+        return choice == QMessageBox.Discard
 
     def closeEvent(self, e):
         if not self.discard():
             e.ignore()
+        else:
+            self.cancel_worker()
 
     def dragEnterEvent(self, e):
         if e.mimeData().hasUrls():
             e.acceptProposedAction()
 
     def dropEvent(self, e):
-        self.load(e.mimeData().urls()[0].toLocalFile())
+        for url in e.mimeData().urls():
+            if url.isLocalFile():
+                self.route_open(url.toLocalFile())
 
-    def load(self, path):
+    def load(self, path, initial=None, inputs=()):
         if not self.discard():
             return
         try:
             source = Path(path)
-            data = source.read_bytes()
+            data = initial if initial is not None else source.read_bytes()
             with pdf.open(stream=data, filetype="pdf") as d:
                 if d.needs_pass:
                     raise ValueError(
@@ -832,34 +885,43 @@ class Window(QWidget):
                     or not d.permissions & pdf.PDF_PERM_MODIFY
                     or d.metadata.get("encryption")
                 )
+                self.copy_allowed = bool(d.permissions & pdf.PDF_PERM_COPY)
+                self.print_allowed = bool(d.permissions & pdf.PDF_PERM_PRINT)
                 count = len(d)
                 scale = min(1.5, (self.width() - 235) / d[0].rect.width)
-                spans(d[0])
+                list(spans(d[0]))
             self.canvas.select.clip = None
             self.source = source
-            self.data = self.saved = data
+            self.input_paths = (
+                {Path(path) for path in inputs} if initial is not None else {source}
+            )
+            self.data = data
+            self.last_copy = None
+            self.copy_info.hide()
+            self.fit_mode = 0
+            self.saved = data if initial is None else None
+            self.current_doc = None
+            self.field_index = -1
             self.past.clear()
             self.future.clear()
             self.n = 0
             self.scale = scale
             self.count = count
-            self.num.blockSignals(True)
-            self.num.setRange(1, count)
-            self.num.blockSignals(False)
-            self.total.setText("of " + str(count))
             self.home.hide()
+            fit_header(self)
             self.readonly = readonly
             for name, b in self.buttons.items():
                 b.setEnabled(name == "Read" or not readonly)
-            self.pagesbutton.show()
+            for widget in self.controls:
+                widget.show()
+            self.printbutton.setEnabled(self.print_allowed)
+            self.organizer.setEnabled(not readonly)
+            self.convert.setEnabled(not readonly)
+            self.pages.setDragEnabled(not readonly)
             self.pages.hide()
             self.pagesbutton.setChecked(False)
             self.pages.clear()
-            for i in range(count):
-                item = QListWidgetItem(str(i + 1), self.pages)
-                item.setSizeHint(QSize(126, 128))
-            self.panel.show()
-            self.findbar.show()
+
             self.findbox.clear()
             self.clear_search()
             self.select_tool("Read")
@@ -868,6 +930,9 @@ class Window(QWidget):
             self.save.setEnabled(not readonly)
             self.render()
             self.view.verticalScrollBar().setValue(0)
+            self.fit_timer.start(0)
+            self.canvas.setFocus()
+            return True
         except Exception as e:
             QMessageBox.warning(self, "Cannot open PDF", str(e))
 
@@ -881,22 +946,29 @@ class Window(QWidget):
                 self.num.setValue(self.n + 1)
                 return
             self.n = n
+            self.field_index = -1
             self.render()
             self.view.verticalScrollBar().setValue(0)
 
     def zoom(self, f):
         if not self.edit.apply():
             return
-        if f == -1:
-            self.scale = min(
-                (self.view.width() - 10) / self.width_pt,
-                (self.view.height() - 10) / self.height_pt,
-            )
+        if f in (-1, 0):
+            self.fit_mode = f
+            self.refit()
         else:
-            self.scale = (
-                self.scale * f if f else (self.view.width() - 26) / self.width_pt
+            self.fit_mode = None
+            xbar, ybar = self.view.horizontalScrollBar(), self.view.verticalScrollBar()
+            center_x = (xbar.value() + self.view.viewport().width() / 2) / self.scale
+            center_y = (ybar.value() + self.view.viewport().height() / 2) / self.scale
+            self.scale *= f
+            self.render()
+            xbar.setValue(
+                round(center_x * self.scale - self.view.viewport().width() / 2)
             )
-        self.render()
+            ybar.setValue(
+                round(center_y * self.scale - self.view.viewport().height() / 2)
+            )
 
     def record(self, stack):
         stack.append((self.data, self.n))
@@ -906,6 +978,8 @@ class Window(QWidget):
             stack.pop(0)
 
     def history(self, a, b):
+        if self.placing_signature():
+            return
         if self.edit.selection is not None:
             self.edit.cancel()
             return
@@ -915,7 +989,30 @@ class Window(QWidget):
             self.render()
 
     def render(self):
+        same_doc = self.data is self.current_doc
+        same_page = same_doc and self.last_page == self.n
+        old_ids = self.canvas.select.ids.copy() if same_page else set()
+        if not same_doc:
+            self.clear_search()
+            self.current_doc = self.data
+            for i in getattr(self, "cached_icons", set()):
+                if i < self.pages.count():
+                    self.pages.item(i).setIcon(QIcon())
+            self.cached_icons = set()
+        self.last_page = self.n
         with pdf.open(stream=self.data, filetype="pdf") as d:
+            if self.pages.count() != len(d):
+                self.count = len(d)
+                self.pages.blockSignals(True)
+                self.pages.clear()
+                for i in range(self.count):
+                    item = QListWidgetItem(str(i + 1), self.pages)
+                    item.setSizeHint(QSize(116, 128))
+                self.pages.blockSignals(False)
+                self.num.blockSignals(True)
+                self.num.setRange(1, self.count)
+                self.num.blockSignals(False)
+                self.total.setText("of " + str(self.count))
             page = d[self.n]
             self.found = None
             self.height_pt = page.rect.height
@@ -924,13 +1021,25 @@ class Window(QWidget):
                 max(0.15, self.scale), 6, 5000 / max(page.rect.width, page.rect.height)
             )
             m = pdf.Matrix(self.scale, self.scale)
-            pix = page.get_pixmap(matrix=m, alpha=False)
+            if self.hit_rect and self.hit_rect[0] == self.n:
+                r = self.hit_rect[1] * m
+                self.found = QRectF(r.x0, r.y0, r.width, r.height)
+            dpr = self.devicePixelRatioF()
+            factor = min(
+                dpr, 6400 / (self.scale * max(page.rect.width, page.rect.height))
+            )
+            pix = page.get_pixmap(
+                matrix=pdf.Matrix(self.scale * factor, self.scale * factor), alpha=False
+            )
             image = QImage(
                 pix.samples, pix.width, pix.height, pix.stride, QImage.Format_RGB888
             ).copy()
             self.canvas.hit = None
+            image.setDevicePixelRatio(factor)
             self.canvas.setPixmap(QPixmap.fromImage(image))
-            self.canvas.setFixedSize(image.size())
+            self.canvas.setFixedSize(
+                round(pix.width / factor), round(pix.height / factor)
+            )
             self.items = list(spans(page))
             self.drawings = marks(page)
             self.canvas.targets = []
@@ -945,8 +1054,26 @@ class Window(QWidget):
                 r = pdf.Rect(s["bbox"]) * page.rotation_matrix * m
                 self.canvas.boxes.append(QRectF(r.x0, r.y0, r.width, r.height))
             self.view_matrix = page.rotation_matrix * m
+            self.internal_links = [
+                (l["from"], l["page"])
+                for l in page.get_links()
+                if l["kind"] == pdf.LINK_GOTO and l.get("page", -1) >= 0
+            ]
+            fields = []
+            for field in page.widgets():
+                r = field.rect * self.view_matrix
+                fields.append((QRectF(r.x0, r.y0, r.width, r.height), locked(d, field)))
+            self.fields = sorted(fields, key=lambda f: (round(f[0].top()), f[0].left()))
+            if self.field_index >= len(fields):
+                self.field_index = -1
             self.canvas.select.load(page, m)
-        self.pages.item(self.n).setIcon(QIcon())
+            if old_ids:
+                self.canvas.select.ids = {
+                    i for i in old_ids if i < len(self.canvas.select.objects)
+                }
+                self.canvas.select.refresh()
+        if not same_page:
+            self.fit_timer.start(0)
         self.pages.setCurrentRow(self.n)
         self.thumbnails()
         self.num.blockSignals(True)
@@ -960,13 +1087,24 @@ class Window(QWidget):
 
     def instructions(self):
         self.canvas.update()
+        if self.mode == "Sign" and self.pending_sign:
+            self.status.setText(
+                f"{self.pending_sign.size:.0f} pt  •  Click the top left to place  •  + / − resize  •  Esc to cancel"
+            )
+            return
         tips = {
+            "Fill form": "Click a highlighted field  •  Tab to move  •  Space or Enter to fill",
+            "Comment": "Click anywhere to add a sticky note",
+            "Sign": "Click to place a handwritten mark  •  No certificate will be applied",
+            "Image": "Click the top left corner for an image",
+            "Underline": "Click text to underline it  •  Ctrl+Z to undo",
+            "Strikeout": "Click text to strike it out  •  Ctrl+Z to undo",
             "Select & move": "Drag a box or Ctrl+click   •   Ctrl+C to copy   •   Ctrl+V to paste   •   Right-click to paste here",
             "Read": "Drag to pan   •   Scroll to turn pages   •   Ctrl+F to find   •   Choose Edit text to make changes",
             "Edit text": "Click text to edit in place   •   Enter to apply   •   Esc to cancel",
             "Delete text": "Click text to delete it   •   Ctrl+Z to undo   •   Esc to read",
             "Add text": "Click a starting point and type   •   Enter to apply",
-            "Add tick": "Click to place a tick or click an added tick to remove it   •   Esc to read",
+            "Add tick": "Click a checkbox to toggle its value  •  Click flat paper to draw a tick",
             "Highlight": "Click a text line to toggle its highlight   •   Esc to read",
             "Remove marks": "Click an outlined drawing to remove it   •   Esc to read",
         }
@@ -978,6 +1116,17 @@ class Window(QWidget):
             self.status.setText(tips[self.mode])
 
     def caption(self):
+        dirty = self.saved is not self.data
+        self.doc_name.setText(("Unsaved  ·  " if dirty else "") + self.source.name)
+        self.doc_name.setToolTip(str(self.source))
+        if self.last_copy:
+            self.copy_info.setText(
+                self.fontMetrics().elidedText(
+                    "Open · " + self.last_copy.name, Qt.ElideMiddle, 141
+                )
+            )
+            self.copy_info.setToolTip("Open saved copy: " + str(self.last_copy))
+            self.copy_info.show()
         self.setWindowTitle(
             ("* " if self.saved is not self.data else "")
             + self.source.name
@@ -985,7 +1134,9 @@ class Window(QWidget):
         )
 
     def export(self):
-        if not self.edit.apply():
+        if self.placing_signature():
+            return
+        if not self.data or self.readonly or not self.edit.apply():
             return
         name = self.source.with_name(self.source.stem + " - edited.pdf")
         path = QFileDialog.getSaveFileName(
@@ -993,20 +1144,134 @@ class Window(QWidget):
         )[0]
         if path:
             try:
+                self.protect_inputs(Path(path))
                 save_copy(self.data, self.source, Path(path))
                 self.saved = self.data
+                self.last_copy = Path(path)
                 self.caption()
                 self.status.setText("Saved   •   " + Path(path).name)
+                return True
             except Exception as e:
                 QMessageBox.warning(self, "Could not save", str(e))
 
 
+class Workspace(QTabWidget):
+    """Each tab owns its input bytes, undo stack and background search."""
+
+    def __init__(self):
+        super().__init__()
+        self.recents = []
+        self.setDocumentMode(True)
+        self.setTabsClosable(True)
+        self.setMovable(True)
+        self.setTabBarAutoHide(True)
+        self.tabCloseRequested.connect(self.close_tab)
+        self.currentChanged.connect(self.sync_title)
+        self.home()
+        self.setWindowIcon(self.widget(0).windowIcon())
+        available = self.screen().availableGeometry()
+        self.resize(
+            min(1210, available.width() - 32), min(790, available.height() - 64)
+        )
+        QShortcut(QKeySequence("Ctrl+T"), self, activated=self.home)
+        QShortcut(
+            QKeySequence("Ctrl+W"),
+            self,
+            activated=lambda: self.close_tab(self.currentIndex()),
+        )
+
+    def home(self):
+        for i in range(self.count()):
+            if not self.widget(i).data:
+                self.setCurrentIndex(i)
+                self.widget(i).recent.setVisible(bool(self.recents))
+                return self.widget(i)
+        view = Window()
+        view.workspace = self
+        view.recent.setVisible(bool(self.recents))
+        view.windowTitleChanged.connect(lambda _t: self.sync_title())
+        self.addTab(view, "Home")
+        self.setCurrentWidget(view)
+        return view
+
+    def sync_title(self, *_):
+        for i in range(self.count()):
+            view = self.widget(i)
+            if view.data:
+                name = ("* " if view.data is not view.saved else "") + view.source.name
+                self.setTabText(
+                    i,
+                    self.fontMetrics()
+                    .elidedText(name, Qt.ElideMiddle, 200)
+                    .replace("&", "&&"),
+                )
+                self.setTabToolTip(i, str(view.source))
+        if self.currentWidget():
+            self.setWindowTitle(self.currentWidget().windowTitle())
+
+    def open_doc(self, path, initial=None, inputs=()):
+        view = self.home()
+        if view.load(path, initial, inputs) and initial is None:
+            self.recents = [Path(path)] + [x for x in self.recents if x != Path(path)][
+                :7
+            ]
+        self.sync_title()
+
+    def close_tab(self, i):
+        view = self.widget(i)
+        if view is None or not view.discard():
+            return
+        view.cancel_worker()
+        self.removeTab(i)
+        view.deleteLater()
+        if not self.count():
+            self.home()
+
+    def closeEvent(self, event):
+        for i in range(self.count()):
+            view = self.widget(i)
+            if view.data is not view.saved or view.edit.selection is not None:
+                self.setCurrentIndex(i)
+                if not view.discard():
+                    event.ignore()
+                    return
+        for i in range(self.count()):
+            self.widget(i).cancel_worker()
+        event.accept()
+
+
+def find_worker():
+    # QProcess supplies anonymous pipes even in a windowed Windows build.
+    if sys.stdin is None or sys.stdout is None:
+        import ctypes
+        import msvcrt
+        import os
+
+        get_handle = ctypes.windll.kernel32.GetStdHandle
+        get_handle.restype = ctypes.c_void_p
+        src = os.fdopen(
+            msvcrt.open_osfhandle(get_handle(-10), os.O_RDONLY | os.O_BINARY), "rb"
+        )
+        dst = os.fdopen(
+            msvcrt.open_osfhandle(get_handle(-11), os.O_WRONLY | os.O_BINARY), "wb"
+        )
+    else:
+        src, dst = sys.stdin.buffer, sys.stdout.buffer
+    term = json.loads(src.readline())
+    hits = docs.find_hits(src.read(), term)
+    dst.write(b"FOLIO_RESULTS:" + json.dumps(hits).encode())
+    dst.flush()
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["--find-worker"]:
+        find_worker()
+        sys.exit(0)
     app = QApplication(sys.argv)
     app.setStyle("Fusion")
     app.setStyleSheet(style)
-    win = Window()
     if sys.argv[1:] == ["--self-test"]:
+        win = Window()
         with tempfile.TemporaryDirectory() as folder:
             src = Path(folder) / "input.pdf"
             target = Path(folder) / "output.pdf"
@@ -1055,8 +1320,89 @@ if __name__ == "__main__":
                 assert check[0].search_for("Edited") and not check[0].search_for(
                     "Original"
                 )
+            win.saved = win.data
+            assert win.load(target)
+            win.select_tool("Add text")
+            phrase = "မြန်မာစာ"
+            win.record_data(
+                place(
+                    win.data,
+                    1,
+                    "Add text",
+                    (65, 120),
+                    (phrase, "Myanmar Text", 14, False, False, "#142d52", False),
+                )
+            )
+            win.apply_organize("blank")
+            assert win.count == 3
+            win.undo.click()
+            assert win.count == 2
+            out = Path(folder) / "myanmar.pdf"
+            save_copy(win.data, target, out)
+            with pdf.open(out) as check:
+                assert check[1].search_for(phrase)
+
+            # Exercise the bundled decoders, transparency and PDF insertion.
+            from PIL import Image, ImageDraw
+            from signature_ui import SignatureDialog
+            from signature_preview import SignaturePreview
+
+            sig = SignatureDialog(win)
+            test_image = Image.new("RGB", (160, 80), "white")
+            ImageDraw.Draw(test_image).line(
+                [(25, 51), (85, 21), (116, 55)], fill="#153478", width=4
+            )
+            for fmt in ("png", "jpg", "bmp", "webp"):
+                path = Path(folder) / ("mark." + fmt)
+                test_image.save(path)
+                assert sig.open_image(path)
+            sig.auto.click()
+            assert sig.model.image.getpixel((0, 0))[3] == 0
+            sig.model.select("Box", [(16, 10), (139, 68)])
+            sig.refresh()
+            sig.tool_buttons["Crop"].click()
+            sig.apply_crop_button.click()
+            assert sig.model.image.size == (124, 59) and not sig.trim.isChecked()
+            sig.use.click()
+            win.pending_sign = SignaturePreview(sig.mark)
+            win.select_tool("Sign")
+            win.click_tool("Sign", (70, 220))
+            assert win.pending_sign is None and win.mode == "Read"
+            signed = Path(folder) / "visual-mark.pdf"
+            save_copy(win.data, target, signed)
+            with pdf.open(signed) as check:
+                assert any(
+                    img[1] and img[2:4] == (124, 59)
+                    for img in check[win.n].get_images()
+                )
+
+            from about import documents
+            from time import monotonic, sleep
+
+            docs_to_check = documents()
+            assert len(docs_to_check) >= 10
+            for doc_path in docs_to_check.values():
+                assert doc_path.read_text(encoding="utf-8-sig").strip()
+            # Run a real Qt child search, including from a one-file bootloader.
+            volume = Path(folder) / "many.pdf"
+            with pdf.open() as check:
+                for n in range(42):
+                    check.new_page().insert_text((60, 90), f"Example {n}")
+                check.save(volume)
+            win.saved = win.data
+            assert win.load(volume)
+            win.findbox.setText("Example")
+            win.search(1)
+            deadline = monotonic() + 30
+            while win.worker is not None and monotonic() < deadline:
+                app.processEvents()
+                sleep(0.01)
+            assert (
+                win.worker is None and len(win.results) == 42 and win.found is not None
+            )
         sys.exit(0)
+    win = Workspace()
     win.show()
-    if len(sys.argv) > 1:
-        QTimer.singleShot(0, lambda: win.load(sys.argv[1]))
+    for path in sys.argv[1:]:
+        QTimer.singleShot(0, lambda path=path: win.open_doc(path))
     sys.exit(app.exec())

@@ -221,15 +221,20 @@ class Selection:
             painter.setOpacity(0.78)
             for i in self.ids:
                 r = self.rects[i].adjusted(-1, -1, 1, 1)
-                painter.drawPixmap(r.translated(self.offset), self.canvas.pixmap(), r)
+                pix = self.canvas.pixmap()
+                ratio = pix.devicePixelRatioF()
+                source = QRectF(
+                    r.x() * ratio, r.y() * ratio, r.width() * ratio, r.height() * ratio
+                )
+                painter.drawPixmap(r.translated(self.offset), pix, source)
             painter.setOpacity(1)
-        painter.setPen(QPen(QColor("#205bda"), 1.4))
-        painter.setBrush(QColor(32, 94, 244, 39))
+        painter.setPen(QPen(QColor("#077666"), 1.4))
+        painter.setBrush(QColor(23, 172, 143, 43))
         for i in self.ids:
             painter.drawRect(
                 self.rects[i].translated(self.offset).adjusted(-1, -1, 1, 1)
             )
-        painter.setPen(QPen(QColor("#095bd5"), 1, Qt.DashLine))
+        painter.setPen(QPen(QColor("#08695f"), 1, Qt.DashLine))
         if self.rubber is not None:
             painter.drawRect(self.rubber)
         elif self.hover is not None and not self.moving:

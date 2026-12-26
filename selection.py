@@ -2,7 +2,9 @@
 
 from dataclasses import dataclass
 
-from engine import face, letters, marks, match, pdf, spans
+import text_markup
+from engine import letters, marks, match, pdf, spans, text_line
+from form_fields import locked
 
 
 @dataclass
@@ -75,22 +77,11 @@ def write_span(page, s, delta):
     if not s["horizontal"]:
         raise ValueError("This selection includes rotated or transparent text.")
     value = s["text"]
-    path = face(match(s), bool(s["flags"] & 16), bool(s["flags"] & 2))
-    font = pdf.Font(fontfile=path)
-    if any(not font.has_glyph(ord(c)) or 0x590 <= ord(c) <= 0x109F for c in value):
-        raise ValueError("No matching font for part of this selection.")
+    line = text_line(value, match(s), bool(s["flags"] & 16), bool(s["flags"] & 2))
     start = pdf.Point(s["origin"]) + delta
-    width = font.text_length(value, fontsize=s["size"])
+    width = line.width * s["size"]
     stretch = pdf.Rect(s["bbox"]).width / max(0.01, width)
-    page.insert_text(
-        start,
-        value,
-        fontfile=path,
-        fontname="FS" + path.split("\\")[-1].split(".")[0],
-        fontsize=s["size"],
-        color=pdf.sRGB_to_pdf(s["color"]),
-        morph=(start, pdf.Matrix(stretch, 1)),
-    )
+    line.insert(page, start, s["size"], pdf.sRGB_to_pdf(s["color"]), stretch=stretch)
 
 
 def transform(data, n, objects, movement=None):
@@ -114,7 +105,14 @@ def transform(data, n, objects, movement=None):
         selected = [s for k, s in enumerate(original) if k in ids]
         boxes = [o.rect for o in objects if o.kind == "drawing"]
         if movement:
+            stationary = [
+                w.rect
+                for w in p.widgets()
+                if not any(o.kind == "checkbox" and o.key == w.xref for o in objects)
+            ]
             for o in objects:
+                if any((o.rect + shift).intersects(r) for r in stationary):
+                    raise ValueError("The selection would cover a form field.")
                 for s in kept:
                     hit = (o.rect + shift) & pdf.Rect(s["bbox"])
                     if (
@@ -131,27 +129,11 @@ def transform(data, n, objects, movement=None):
                 raise ValueError("Selection overlaps a hyperlink.")
             p.add_redact_annot(r, fill=False, cross_out=False)
 
-        for o in objects:
-            if o.kind == "tick":
-                a = p.load_annot(o.key)
-                strokes = [
-                    [tuple(pdf.Point(*v) + delta) for v in stroke]
-                    for stroke in a.vertices
-                ]
-                p.delete_annot(a)
-                if movement:
-                    a = p.add_ink_annot(strokes)
-                    a.set_info(subject="PDF Editor tick")
-                    a.set_border(width=1.7)
-                    a.set_colors(stroke=(0.03, 0.28, 0.62))
-                    a.update()
-            if o.kind == "checkbox":
-                w = p.load_widget(o.key)
-                if movement:
-                    w.rect = w.rect + shift
-                    w.update()
-                else:
-                    p.delete_widget(w)
+        if selected:
+            destinations = [
+                pdf.Rect(s["bbox"]) + shift if movement else None for s in selected
+            ]
+            text_markup.retarget(p, selected, destinations)
         # Keep form appearances and annotations separate from page content.
         kind, refs = d.xref_get_key(p.xref, "Annots")
         d.xref_set_key(p.xref, "Annots", "null")
@@ -194,6 +176,31 @@ def transform(data, n, objects, movement=None):
             for s in selected:
                 write_span(p, s, delta)
         d.xref_set_key(p.xref, "Annots", refs if kind != "null" else "null")
+        # Widget deletion can hold a reference to the next annotation. Do
+        # it after the last page reload, with the original /Annots restored.
+        p = d.reload_page(p)
+        for o in objects:
+            if o.kind == "tick":
+                a = p.load_annot(o.key)
+                strokes = [
+                    [tuple(pdf.Point(*v) + delta) for v in stroke]
+                    for stroke in a.vertices
+                ]
+                p.delete_annot(a)
+                if movement:
+                    a = p.add_ink_annot(strokes)
+                    a.set_info(subject="PDF Editor tick")
+                    a.set_border(width=1.7)
+                    a.set_colors(stroke=(0.03, 0.28, 0.62))
+                    a.update()
+            if o.kind == "checkbox":
+                w = p.load_widget(o.key)
+                if locked(d, w):
+                    raise ValueError("This form field is read only or locked.")
+                if movement:
+                    text_markup.move_rect(p, w.xref, w.rect, w.rect + shift)
+                else:
+                    p.delete_widget(w)
         result = d.tobytes(garbage=3, deflate=True)
     with pdf.open(stream=result, filetype="pdf") as check:
         if letters(spans(check[n])) != letters(original if movement else kept):
