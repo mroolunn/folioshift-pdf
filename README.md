@@ -19,7 +19,13 @@ Both editions include the same tools. Choose just one. No archive extraction or 
 
 [Report a problem](https://github.com/mroolunn/folioshift-pdf/issues) · [All releases](https://github.com/mroolunn/folioshift-pdf/releases) · [Support development](https://buymeacoffee.com/oungmrooluw)
 
-![FolioShift with two form rows selected and page thumbnails on the left](preview.png)
+## FolioShift PDF 1.1.4 in Windows
+
+![FolioShift PDF 1.1.4 showing a cropped signature on a sample project handover, with page thumbnails and the Sign tool visible](docs/screenshots/v1.1.4/workspace.png)
+
+The sample signature above was cropped and placed with **Forms → Sign**. Its transparent background lets the color of the approval panel show through.
+
+[Home screen](docs/screenshots/v1.1.4/home.png) · [Dark mode](docs/screenshots/v1.1.4/dark.png) · [Myanmar text example](docs/screenshots/v1.1.4/myanmar.png)
 
 ## Crop a signature in 1.1.4
 
@@ -27,11 +33,11 @@ Choose **Sign → From image** and open your photo. Click **Crop** and drag a fr
 
 Click **Apply crop** or press **Enter** to keep the framed area. **Esc** cancels the frame. You can crop again, undo with **Ctrl+Z**, redo with **Ctrl+Y**, or use **Reset** to return to the full original. Cropping turns off **Trim margins** to preserve the padding you chose. You can turn it back on to trim transparent borders. Only the finished image is placed in the PDF. The original photo stays unchanged.
 
-![Adjusting the signature crop before placing it in a PDF](crop-preview.png)
+![A crop frame with eight resize handles around the sample ink in FolioShift PDF 1.1.4](docs/screenshots/v1.1.4/crop.png)
 
-## Image signatures in 1.1.3
+## Clean up a signature image
 
-![FolioShift signature editor with a synthetic ink sample and a transparent background](signature-preview.png)
+![The cropped image on the transparency grid with the Restore brush selected](docs/screenshots/v1.1.4/signature.png)
 
 1. Choose **Sign → From image** and drop in a still PNG, JPEG, WebP or BMP. For freehand ink, use **Draw by hand**.
 2. For a photo of ink on paper, click **Remove background**. Adjust **Strength** to reduce shadows or retain faint lines. Skip this step if your PNG is already transparent. Press and hold **Hold for original** to compare the edited and original images. White and dark previews only change the display.
@@ -41,13 +47,11 @@ Click **Apply crop** or press **Enter** to keep the framed area. **Esc** cancels
 
 The editor processes images locally. Inputs are limited to 64 MiB and 48 megapixels, with up to 32,768 pixels on either axis. It works on a copy scaled to at most 2,048 pixels on its longer side. Automatic removal works best with dark ink on light, plain paper. Check faint lines and strong shadows before placing. The PDF contains a reusable visual mark that another person can extract. This feature does not authenticate the signer or apply a certificate.
 
-## Workspace in 1.1.2
+## Workspace
 
 Open an existing document on the mint side of Home, or start a new file from the options beside it. The navy toolbar keeps file actions, search and printing above the page. Use **Pages** on the left and editing tools on the right. At narrow widths, the Open PDF and Pages buttons become icons. Hover for their names. Keyboard shortcuts are unchanged.
 
-[Home preview](home-preview.png) · [Dark mode with Myanmar text](dark-preview.png)
-
-## Features introduced in 1.1.1
+## Editing tools
 
 - Keep multiple PDFs open in separate tabs. Ctrl+T opens Home, Ctrl+W closes the active tab, and Ctrl+O opens another PDF. The recent-file list lasts for the current session and can be cleared. Use the moon icon for dark mode.
 - Start a blank document, combine editable PDFs, or turn PNG and JPEG images into pages. **Organize pages** rotates, moves, duplicates, deletes, inserts, extracts and splits pages. Drag a thumbnail onto another to move it. Split writes the pages up to and including the current page to the first file and the rest to the second.
